@@ -808,6 +808,12 @@ typedef struct {
     stop_list stops;
     char *raw_body;
     char *prompt_text;
+    /* /v1/completions scoring mode: teacher-forced continuation whose per-token
+     * logprobs are reported under the current steering state. No sampling
+     * runs; the tokens are fed exactly as given. */
+    char *score_text;
+    ds4_tokens score_tokens;
+    int logprobs_k;
     tool_schema_orders tool_orders;
     int max_tokens;
     int top_k;
@@ -1019,6 +1025,8 @@ static void request_free(request *r) {
     free(r->stops.v);
     free(r->raw_body);
     free(r->prompt_text);
+    free(r->score_text);
+    ds4_tokens_free(&r->score_tokens);
     stop_list_clear(&r->responses_live_call_ids);
     free(r->responses_live_call_ids.v);
     free(r->responses_live_suffix_text);
@@ -5715,11 +5723,19 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
                 goto bad;
             }
             got_thinking = true;
-        } else if (!strcmp(key, "stop")) {
-            if (!parse_stop(&p, &r->stops)) {
+        } else if (!strcmp(key, "score_text")) {
+            if (!json_string_replace(&p, &r->score_text)) {
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "logprobs")) {
+            double v = 0.0;
+            if (!json_number(&p, &v)) {
+                free(key);
+                goto bad;
+            }
+            r->logprobs_k = v > 0.0 ? (int)v : 0;
+            if (r->logprobs_k > 20) r->logprobs_k = 20;
         } else if (!json_skip_value(&p)) {
             free(key);
             goto bad;
@@ -5751,7 +5767,20 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     chat_msgs_push(&msgs, user_msg);
     r->prompt_text = render_chat_prompt_text_for_syntax(
         r->model_syntax, &msgs, NULL, NULL, r->think_mode);
+    if (r->score_text && r->stream) {
+        request_free(r);
+        snprintf(err, errlen, "score_text requires stream=false");
+        return false;
+    }
+    if (r->score_text && !e) {
+        request_free(r);
+        snprintf(err, errlen, "score_text requires an engine");
+        return false;
+    }
     ds4_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
+    if (r->score_text) {
+        ds4_tokenize_text(e, r->score_text, &r->score_tokens);
+    }
     chat_msgs_free(&msgs);
     free(prompt);
     return true;
@@ -14773,13 +14802,141 @@ decode_again:
 /* Keep cancellation installed for the entire request, including every early
  * return in the large protocol/generation path. The callback is cleared before
  * the client thread can destroy its stack-owned job. */
+/* Teacher-forced scoring mode for /v1/completions.  The prompt is prefilled
+ * through the normal sync path, then each score_text token is fed without
+ * sampling while the session's next-token distribution is captured before the
+ * feed.  Scoring the same text under two steering configurations yields
+ * matched per-token logprobs, which is the evaluation primitive steering
+ * sweeps need.  No speculative decoding runs here: every captured step sees
+ * full-vocab logits for its own position. */
+static void run_score_job(server *s, server_slot *slot, job *j) {
+    request *r = &j->req;
+    char err[160];
+    err[0] = '\0';
+    if (r->score_tokens.len == 0) {
+        http_error(j->fd, s->enable_cors, 400,
+                   "score_text tokenized to zero tokens");
+        return;
+    }
+    const int room =
+        ds4_session_ctx(slot->session) - ds4_session_pos(slot->session);
+    if (room < (int)r->score_tokens.len) {
+        http_error(j->fd, s->enable_cors, 400,
+                   "prompt + score_text exceed context");
+        return;
+    }
+
+    const int rc = server_session_sync(s, slot, &r->prompt, err, sizeof(err));
+    if (rc != 0) {
+        http_error(j->fd, s->enable_cors, 500,
+                   rc == DS4_SESSION_SYNC_INTERRUPTED ?
+                       "scoring interrupted" : "prefill failed");
+        return;
+    }
+
+    const int k = r->logprobs_k;
+    const int n = (int)r->score_tokens.len;
+    ds4_token_score *lps = xmalloc((size_t)n * sizeof(lps[0]));
+    ds4_token_score *tops = k > 0 ?
+        xmalloc((size_t)n * (size_t)k * sizeof(tops[0])) : NULL;
+    int *ntops = k > 0 ? xmalloc((size_t)n * sizeof(int)) : NULL;
+    int scored = 0;
+    const char *finish = "stop";
+
+    server_generation_enter(s);
+    for (int i = 0; i < n && !job_cancelled(j) && !g_stop_requested; i++) {
+        const int token = r->score_tokens.v[i];
+        if (!ds4_session_token_logprob(slot->session, token, &lps[i])) {
+            finish = "error";
+            snprintf(err, sizeof(err), "logprob capture failed");
+            break;
+        }
+        if (k > 0) {
+            ntops[i] = ds4_session_top_logprobs(slot->session,
+                                                &tops[(size_t)i * k], k);
+        }
+        if (server_eval_token(s, slot, token, err, sizeof(err)) != 0) {
+            finish = "error";
+            break;
+        }
+        scored++;
+    }
+    server_generation_leave(s);
+    if (job_cancelled(j) || g_stop_requested) {
+        free(lps);
+        free(tops);
+        free(ntops);
+        http_error(j->fd, s->enable_cors, 499, "scoring cancelled");
+        return;
+    }
+
+    buf b = {0};
+    buf_printf(&b,
+               "{\"id\":\"score-%ld\",\"object\":\"text_completion\",\"created\":%ld,\"model\":",
+               (long)time(NULL), (long)time(NULL));
+    json_escape(&b, r->model);
+    buf_puts(&b, ",\"choices\":[{\"text\":");
+    json_escape(&b, r->score_text);
+    buf_puts(&b, ",\"index\":0,\"finish_reason\":");
+    json_escape(&b, finish);
+    buf_puts(&b, ",\"logprobs\":{\"tokens\":[");
+    for (int i = 0; i < scored; i++) {
+        if (i) buf_putc(&b, ',');
+        size_t piece_len = 0;
+        char *piece = ds4_token_text(s->engine, r->score_tokens.v[i], &piece_len);
+        json_escape(&b, piece ? piece : "");
+        free(piece);
+    }
+    buf_puts(&b, "],\"token_logprobs\":[");
+    for (int i = 0; i < scored; i++) {
+        if (i) buf_putc(&b, ',');
+        buf_printf(&b, "%.6g", (double)lps[i].logprob);
+    }
+    buf_puts(&b, "],\"top_logprobs\":[");
+    if (k > 0) {
+        for (int i = 0; i < scored; i++) {
+            if (i) buf_putc(&b, ',');
+            buf_putc(&b, '{');
+            for (int t = 0; t < ntops[i]; t++) {
+                const ds4_token_score *ts = &tops[(size_t)i * k + t];
+                if (ts->id < 0) break;
+                if (t) buf_putc(&b, ',');
+                size_t piece_len = 0;
+                char *piece = ds4_token_text(s->engine, ts->id, &piece_len);
+                json_escape(&b, piece ? piece : "");
+                free(piece);
+                buf_printf(&b, ":%.6g", (double)ts->logprob);
+            }
+            buf_putc(&b, '}');
+        }
+    }
+    buf_puts(&b, "]}}],\"usage\":{\"prompt_tokens\":");
+    buf_printf(&b, "%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
+               r->prompt.len, scored, r->prompt.len + scored);
+    buf_puts(&b, "}\n");
+    http_response(j->fd, s->enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    free(lps);
+    free(tops);
+    free(ntops);
+    if (finish[0] == 'e') {
+        fprintf(stderr, "ds4-server: score job failed: %s\n", err);
+    }
+}
+
 static void generate_job(server *s, server_slot *slot, job *j) {
     pthread_mutex_lock(&s->model_mu);
     slot->running = j;
     pthread_mutex_unlock(&s->model_mu);
 
     ds4_session_set_cancel(slot->session, job_cancelled, j);
-    if (!job_cancelled(j)) generate_job_inner(s, slot, j);
+    if (!job_cancelled(j)) {
+        if (j->req.score_text) {
+            run_score_job(s, slot, j);
+        } else {
+            generate_job_inner(s, slot, j);
+        }
+    }
     ds4_session_set_cancel(slot->session, NULL, NULL);
 
     pthread_mutex_lock(&s->model_mu);
@@ -15305,6 +15462,171 @@ static void wait_for_job_or_disconnect(server *s, job *j) {
     pthread_mutex_unlock(&j->mu);
 }
 
+/* Steering hot control for steering-sweep harnesses.
+ *
+ *   GET  /admin/steering  -> {"ffn_scale": F}
+ *   POST /admin/steering  {"file": "/path/directions.f32"}   swap directions
+ *                         {"ffn": F}                          set FFN scale
+ *                         {"file": ..., "ffn": F}             both
+ *
+ * `file` holds one f32 direction per normal model layer, byte-identical in
+ * shape to the startup --dir-steering-file; it overwrites the startup buffers
+ * in place on every session that already loaded steering. Scale changes reuse
+ * the session live-change path, which keeps existing KV state valid. The
+ * server binds a private interface, so this endpoint trusts callers exactly
+ * as much as the inference endpoints do. Live attention-scale changes have no
+ * session API yet; requests that set "attn" are rejected. */
+static void handle_admin_steering(server *s, int fd, const char *body,
+                                  const char *method) {
+    const bool enable_cors = s->enable_cors;
+    if (!strcmp(method, "GET")) {
+        pthread_mutex_lock(&s->inference_mu);
+        const float ffn = s->slot_count > 0 ?
+            ds4_session_directional_steering_ffn(s->slots[0].session) : 0.0f;
+        pthread_mutex_unlock(&s->inference_mu);
+        buf b = {0};
+        buf_printf(&b, "{\"ffn_scale\":%.6g}\n", (double)ffn);
+        http_response(fd, enable_cors, 200, "application/json", b.ptr);
+        buf_free(&b);
+        return;
+    }
+
+    char *file = NULL;
+    bool has_ffn = false;
+    float ffn = 0.0f;
+    bool has_attn = false;
+    const char *p = body;
+    if (body && body[0]) {
+        json_ws(&p);
+        if (*p != '{') {
+            http_error(fd, enable_cors, 400, "expected a JSON object");
+            return;
+        }
+        p++;
+        json_ws(&p);
+        while (*p && *p != '}') {
+            char *key = NULL;
+            if (!json_string(&p, &key)) goto badjson;
+            json_ws(&p);
+            if (*p != ':') {
+                free(key);
+                goto badjson;
+            }
+            p++;
+            json_ws(&p);
+            if (!strcmp(key, "file")) {
+                if (!json_string_replace(&p, &file)) {
+                    free(key);
+                    goto badjson;
+                }
+            } else if (!strcmp(key, "ffn")) {
+                double v = 0.0;
+                if (!json_number(&p, &v)) {
+                    free(key);
+                    goto badjson;
+                }
+                ffn = (float)v;
+                has_ffn = true;
+            } else if (!strcmp(key, "attn")) {
+                double v = 0.0;
+                if (!json_number(&p, &v)) {
+                    free(key);
+                    goto badjson;
+                }
+                has_attn = true;
+            } else if (!json_skip_value(&p)) {
+                free(key);
+                goto badjson;
+            }
+            free(key);
+            json_ws(&p);
+            if (*p == ',') p++;
+            json_ws(&p);
+        }
+    }
+
+    if (has_attn) {
+        free(file);
+        http_error(fd, enable_cors, 400,
+                   "live attention-scale changes are not supported; "
+                   "set --dir-steering-attn at startup");
+        return;
+    }
+
+    int updated = 0;
+    int total = 0;
+    if (file) {
+        const uint64_t need = ds4_engine_directional_steering_floats(s->engine);
+        if (need == 0) {
+            free(file);
+            http_error(fd, enable_cors, 400,
+                       "model does not support directional steering");
+            return;
+        }
+        FILE *fp = fopen(file, "rb");
+        if (!fp) {
+            free(file);
+            http_error(fd, enable_cors, 400, "cannot open steering file");
+            return;
+        }
+        float *dirs = xmalloc(need * sizeof(float));
+        bool ok = fread(dirs, sizeof(float), need, fp) == need &&
+                  fgetc(fp) == EOF;
+        fclose(fp);
+        if (!ok) {
+            free(dirs);
+            free(file);
+            http_error(fd, enable_cors, 400, "steering file size mismatch");
+            return;
+        }
+        pthread_mutex_lock(&s->inference_mu);
+        for (int i = 0; i < s->slot_count; i++) {
+            total++;
+            if (ds4_session_set_directional_steering_dirs(s->slots[i].session,
+                                                          dirs, need) == 0) {
+                updated++;
+            }
+        }
+        pthread_mutex_unlock(&s->inference_mu);
+        free(dirs);
+        free(file);
+        if (updated == 0) {
+            http_error(fd, enable_cors, 500,
+                       "no session accepted the new steering directions");
+            return;
+        }
+    }
+
+    if (has_ffn) {
+        pthread_mutex_lock(&s->inference_mu);
+        for (int i = 0; i < s->slot_count; i++) {
+            total++;
+            if (ds4_session_set_directional_steering_ffn(s->slots[i].session,
+                                                         ffn) == 0) {
+                updated++;
+            }
+        }
+        pthread_mutex_unlock(&s->inference_mu);
+        if (updated == 0) {
+            http_error(fd, enable_cors, 500,
+                       "no session applied the steering scale; "
+                       "is a steering file loaded?");
+            return;
+        }
+    }
+
+    buf b = {0};
+    buf_printf(&b, "{\"ok\":true,\"slots_updated\":%d,\"slots_total\":%d}\n",
+               updated, total);
+    http_response(fd, enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return;
+
+badjson:
+    free(file);
+    http_error(fd, enable_cors, 400, "invalid steering request JSON");
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -15319,6 +15641,12 @@ static void *client_main(void *arg) {
 
     if (!strcmp(hr.method, "OPTIONS")) {
         http_response(fd, s->enable_cors, 204, NULL, "");
+        http_request_free(&hr);
+        goto done;
+    }
+
+    if (!strcmp(hr.path, "/admin/steering")) {
+        handle_admin_steering(s, fd, hr.body, hr.method);
         http_request_free(&hr);
         goto done;
     }
@@ -20986,6 +21314,32 @@ static void test_request_parsers_reject_malformed_duplicate_owned_fields(void) {
     if (ok) request_free(&r);
 }
 
+static void test_completion_score_text_parse_guards(void) {
+    char err[128];
+    request r;
+    bool ok;
+
+    /* Streaming and teacher-forced scoring are mutually exclusive; the guard
+     * fires before any tokenization, so a NULL engine is safe here. */
+    ok = parse_completion_request(NULL,
+        "{\"prompt\":\"hello\",\"score_text\":\"continuation\","
+        "\"stream\":true,\"max_tokens\":1}",
+        1, 100, &r, err, sizeof(err));
+    TEST_ASSERT(!ok);
+    TEST_ASSERT(strstr(err, "stream=false") != NULL);
+    if (ok) request_free(&r);
+
+    /* Scoring needs the engine for plain-text tokenization; the parse layer
+     * must reject engine-less requests rather than dereference NULL. */
+    ok = parse_completion_request(NULL,
+        "{\"prompt\":\"hello\",\"score_text\":\"continuation\","
+        "\"logprobs\":5,\"max_tokens\":1}",
+        1, 100, &r, err, sizeof(err));
+    TEST_ASSERT(!ok);
+    TEST_ASSERT(strstr(err, "engine") != NULL);
+    if (ok) request_free(&r);
+}
+
 static void append_tool_heavy_schema(buf *b, int idx) {
     if (idx) buf_putc(b, ',');
     buf_puts(b, "{\"type\":\"function\",\"function\":{\"name\":");
@@ -23148,6 +23502,7 @@ static void ds4_server_unit_tests_run(void) {
     test_stop_list_streaming_holds_and_trims_stop_text();
     test_json_skip_has_nesting_limit();
     test_request_parsers_reject_malformed_duplicate_owned_fields();
+    test_completion_score_text_parse_guards();
     test_json_parser_handles_tool_heavy_requests();
     test_json_string_handles_surrogates();
     test_json_int_handles_non_finite_values();

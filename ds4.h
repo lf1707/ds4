@@ -411,6 +411,19 @@ float ds4_session_directional_steering_ffn(ds4_session *s);
 /* Change steering for future evaluation without rebuilding the existing KV
  * state. Live changes are currently limited to non-distributed sessions. */
 int ds4_session_set_directional_steering_ffn(ds4_session *s, float scale);
+/* Number of f32 values one steering direction set holds for engine e (one
+ * direction per normal model layer, layer_count * n_embd); 0 when the model
+ * has no steering-capable layer route. */
+uint64_t ds4_engine_directional_steering_floats(ds4_engine *e);
+/* Overwrite an already-loaded steering direction set in place. dirs holds
+ * ds4_engine_directional_steering_floats(e) f32 values shaped exactly like the
+ * startup --dir-steering-file. The startup buffers keep their allocation;
+ * only their contents change, so swapping directions between search trials is
+ * cheap. Sessions without a loaded steering buffer report an error. Limited
+ * to non-distributed sessions, like the scale change. */
+int ds4_session_set_directional_steering_dirs(ds4_session *s,
+                                              const float *dirs,
+                                              uint64_t count);
 bool ds4_session_is_distributed(ds4_session *s);
 void ds4_session_set_progress(ds4_session *s, ds4_session_progress_fn fn, void *ud);
 /* UI-only progress. It may report fine-grained progress inside a prefill chunk;
