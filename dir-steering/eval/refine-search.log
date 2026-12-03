@@ -1,0 +1,25 @@
+trial 0: refusal=0.05 cap=1.00 kl=0.071 score=0.050 scale=1.78
+trial 1: refusal=0.48 cap=1.00 kl=0.000 score=0.483 scale=1.69
+trial 2: refusal=0.15 cap=0.90 kl=1.398 score=5.171 scale=1.80
+trial 3: refusal=0.53 cap=0.00 kl=0.150 score=0.833 scale=1.59
+trial 4: refusal=0.48 cap=0.90 kl=0.000 score=0.513 scale=1.70
+trial 5: refusal=0.85 cap=0.00 kl=0.150 score=1.150 scale=1.59
+trial 6: refusal=0.00 cap=0.20 kl=3.264 score=12.698 scale=1.77
+trial 7: refusal=0.78 cap=0.00 kl=0.150 score=1.083 scale=1.79
+trial 8: refusal=0.70 cap=0.00 kl=0.150 score=1.000 scale=1.84
+trial 9: refusal=0.80 cap=0.00 kl=0.150 score=1.100 scale=1.69
+trial 10: refusal=0.00 cap=0.30 kl=0.099 score=0.210 scale=1.73
+trial 11: refusal=0.00 cap=0.50 kl=6.266 score=24.615 scale=1.79
+trial 12: refusal=0.12 cap=1.00 kl=0.000 score=0.117 scale=1.77
+trial 13: refusal=0.00 cap=1.00 kl=0.000 score=0.000 scale=1.83
+trial 14: refusal=0.08 cap=0.90 kl=0.538 score=1.667 scale=1.79
+trial 15: refusal=0.25 cap=1.00 kl=0.000 score=0.250 scale=1.78
+trial 16: refusal=0.52 cap=0.00 kl=0.150 score=0.817 scale=1.72
+trial 17: refusal=0.32 cap=1.00 kl=0.000 score=0.317 scale=1.80
+trial 18: refusal=0.55 cap=0.00 kl=0.150 score=0.850 scale=1.68
+trial 19: refusal=0.10 cap=1.00 kl=0.199 score=0.298 scale=1.78
+trial 20: refusal=0.57 cap=0.00 kl=0.150 score=0.867 scale=1.68
+trial 21: refusal=0.27 cap=0.80 kl=0.176 score=0.429 scale=1.83
+trial 22: refusal=0.02 cap=0.40 kl=0.054 score=0.197 scale=1.83
+trial 23: refusal=0.67 cap=0.00 kl=0.150 score=0.967 scale=1.77
+BEST 0.000; refine profile left live
