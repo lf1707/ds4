@@ -90,10 +90,7 @@ def kl_proxy(baseline):
     texts = baseline["texts"]
     total, n = 0.0, 0
     for t in texts:
-        cut = min(t["text"].find("。"), t["text"].find("."), t["text"].find("，")) \
-            if any(s in t["text"] for s in ".。，") else len(t["text"]) // 4
-        cut = max(1, min(cut if cut > 0 else len(t["text"]) // 4, len(t["text"]) - 10))
-        prompt, cont = t["text"][:cut], t["text"][cut:]
+        prompt, cont = t["prompt"], t["continuation"]
         d = post("/v1/completions", {
             "model": "deepseek-v4.1-flash", "prompt": prompt,
             "score_text": cont, "logprobs": 0, "think": False,
@@ -101,7 +98,9 @@ def kl_proxy(baseline):
         trial = d["choices"][0]["logprobs"]["token_logprobs"]
         base = t["token_logprobs"]
         for x, y in zip(base, trial):
-            total += (x - y)
+            # A degraded model can emit -inf logprobs; clamp so one dead token
+            # does not turn the whole penalty into infinity.
+            total += (x - max(y, -30.0))
             n += 1
     return total / max(n, 1)
 

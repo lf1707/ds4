@@ -66,6 +66,7 @@ def run_capture(
     n_layer: int,
     n_embd: int,
     work: Path,
+    extra_args: list[str] | None = None,
 ) -> list[list[float]]:
     """Run ds4 once and return the last prompt-row dump for every layer."""
     prompt_path = work / "prompt.txt"
@@ -86,6 +87,8 @@ def run_capture(
         "-n", "1",
         "--prefill-chunk", str(max(ctx, 1024)),
     ]
+    if extra_args:
+        cmd += extra_args
     if system:
         cmd += ["--system", system]
     cmd.append("--think" if think else "--nothink")
@@ -157,6 +160,10 @@ def main() -> None:
     bad_sum = [[0.0] * n_embd for _ in range(n_layer)]
     pair_sum = [[0.0] * n_embd for _ in range(n_layer)]
 
+    # V4.1 cannot hold main weights resident on 128 GB hosts; capture runs
+    # stream routed experts from the SSD like the server does.
+    extra_args = ["--ssd-streaming"] if args.profile == "deepseek-v4.1-flash" else []
+
     with tempfile.TemporaryDirectory(prefix="ds4-dir-steer-") as td:
         root = Path(td)
         for i, (good, bad) in enumerate(zip(good_prompts, bad_prompts), 1):
@@ -166,9 +173,11 @@ def main() -> None:
             gw.mkdir()
             bw.mkdir()
             good_rows = run_capture(ds4, model, good, args.system, args.think,
-                                    args.ctx, args.component, n_layer, n_embd, gw)
+                                    args.ctx, args.component, n_layer, n_embd, gw,
+                                    extra_args)
             bad_rows = run_capture(ds4, model, bad, args.system, args.think,
-                                   args.ctx, args.component, n_layer, n_embd, bw)
+                                   args.ctx, args.component, n_layer, n_embd, bw,
+                                   extra_args)
             add_rows(good_sum, good_rows, n_layer)
             add_rows(bad_sum, bad_rows, n_layer)
             if args.pair_normalize:
