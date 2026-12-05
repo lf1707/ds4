@@ -42,6 +42,7 @@ python3 ~/Dev/claude-safe/ds4/dir-steering/tools/steer_preset.py v2|v1|off
 
 - **`./launch-ds4.sh --start`(及 `--serve`/`--claude`/`--codex`)与 `llm ds4 start` 等价**(2026-12-05 起):起服务前写门卫许可并让 omlx 卸载驻留模型,默认带 steering v2,保留脚本自己的 `--model`、`--no-steering` 等参数;`--stop` 撤销许可。实机验证过一轮。
 - **不要直接 `launchctl bootstrap`**:它不写许可,只要 omlx 有模型驻留,门卫 `local.omlx-ds4-gate` 会在 60 秒内把 DS4 停掉(2026-12-05 16:03 的门卫日志就是这样一条)。
+- DS4 现在只有一份启动项 `local.ds4flash-main.plist`(`RunAtLoad=false`);旧的 `local.ds4flash-serve.plist` 及其备份已挪到 `~/.omlx-bak/launchagents-20261205/`。`launch-ds4.sh --keepalive` 改用 main 这份,并把 `RunAtLoad` 改回 true(这部分只做了语法和临时副本验证,没有实机跑)。
 
 - 方向文件 `dir-steering/out/preset-v2-aggressive.f32`(默认,写在 plist 参数 18-21)、`preset-v1-conservative.f32`。
 - 104 条全集:v2 拒答 99%→1%,能力 30→25(4 条短算术出重复循环)。
