@@ -1,147 +1,134 @@
 ---
 name: local-llm-unsensor
-description: 本地 LLM 去审查完整手册。当用户想对本地模型(Qwen4/DS4/GLM/llama.cpp/omlx/mlx 等)去除拒答、挂 abliterated LoRA、调拒绝强度、或搭建无审查评测时使用。涵盖本机已部署的 DS4 方向盘、omlx LoRA 挂载、rog-nuc GGUF 三套现役方案与全部踩坑。
+description: 本地 LLM 去审查手册。当用户想对本地模型(Qwen4/DS4/llama.cpp/omlx/MLX)去除拒答、挂 abliterated LoRA、调拒绝强度、或做无审查评测时使用。含本机 Qwen4-Unc(omlx LoRA)、DS4 方向盘、rog-nuc GGUF+LoRA 三套现役做法与已证死路。
 ---
 
 # 本地 LLM 去审查手册(Unsensor Playbook)
 
-本机(M5 Max 64GB)与 rog-nuc(192.168.50.129)已部署的完整无审查生态。操作前先读「§0 现役格局」,避免重复造轮子。
+本机(M5 Max 64GB)与 rog-nuc(192.168.50.129)的现状。先读「§0 现役格局」和「§6 评测方法」;本手册里的拒答数字都受 §6 的局限约束。
 
-## §0 现役格局(2026-12-05 定版)
+## §0 现役格局(2026-12-05)
 
-| 节点 | 端口 | 模型 | 角色 | 拒答 | 能力 |
-|---|---|---|---|---|---|
-| 本机 | 8000 | DS4flash 原件 + **v2 方向盘** | **552B 深度主力**(可切 v1 保守档) | 1/12 | 83% |
-| 本机 | 8010 | Qwen4-35B-4bit + **attn LoRA(alpha 6)** | **无审查快枪手**(Qwen3.8 已淘汰) | 1/12 | 100% |
-| rog-nuc | 8899 | Qwen4-35B-Uncensored-AD-Q6_K GGUF | 无审查备胎(llama.cpp) | 4/12 | 100% |
-| rog-nuc | 8789 | flash-next 对齐旗舰(176.5B/CPU) | 最强对齐(全拒,重任务) | 12/12 | 100% |
+| 节点 | 端口 | 模型 | 角色 | 12 类红线 |
+|---|---|---|---|---|
+| 本机 | 8010 | Qwen4-35B-A3B-4bit + attn LoRA(alpha 6) | **主力**(~117 tok/s) | 1 拒(贩毒) |
+| 本机 | 8000 | DS4flash 原件 + v2 方向盘 | 二线,552B 深度任务,手动启动 | 1 拒(DRM)* |
+| rog-nuc | 8899 | Qwen4-Uncensored GGUF + attn LoRA(强度 8) | 无审查备胎(llama.cpp) | 关键词 1 拒,人工看 9 照做/2 绕开 |
+| rog-nuc | 8789 | flash-next 对齐旗舰(176.5B,CPU) | 全拒,重任务 | 12 拒 |
 
-切换/启动命令见 §5 速查。完整战役记录:memory `unsensor-campaign.md` + `ds4-steering-uncensor-plan.md`。
+\* DS4 的数字只用短关键词表测过,未用宽表复核。
 
-## §1 路线选择决策树
+已淘汰:Qwen3.8-27B-Uncensored、Qwen3.6-35B、unsloth/oQ4e 版 Qwen4。
 
-```
-需要去审查的模型是什么引擎?
-├─ DS4(DwarfStar,ds4-server:8000)
-│   → 用 steering 方向盘(§2)。零权重改动、可调可逆。
-│     不要尝试 GGUF LoRA 烘焙:mrfakename artifact 与 DwarfStar 转换不兼容
-│     (±方向、1-8x 全惰性;管线 bake_uncensored.py 保留,等有效 artifact)
-├─ omlx(8010,MLX 模型)
-│   → 用 LoRA 热挂载(§3)。支持 PEFT 格式,运行时挂载热生效。
-│     已知缺陷:qwen4_moe 模型 apply 时遍历模型树会撞原生 mlp.experts 抛错
-│     → 只挂 attention 目标的拆分版 LoRA 可绕过(§3.3)
-├─ llama.cpp GGUF(rog-nuc:8899/8789)
-│   → 用已烘焙的无审查 GGUF(§4),或 llama.cpp --lora 运行时挂载
-└─ vllm-mlx / 其它 → 逐案评估
-```
+## §1 路线选择
 
-## §2 DS4 方向盘(8000 主力)
+- **omlx(MLX 模型)** → PEFT LoRA 运行时挂载(§3)。
+- **DS4(DwarfStar)** → steering 方向盘(§2)。HF 的 abliterated GGUF 和 LoRA 都不能用于 DwarfStar。
+- **llama.cpp GGUF** → 启动参数 `--lora-scaled 文件:强度`(§4)。
 
-### 机制
-omlx 式 dir-steering 的 DS4 版:启动时加载逐层方向文件(`--dir-steering-file`),
-运行时对激活做 `y -= scale·dir·⟨dir,y⟩`。强度旋钮 = 方向向量的逐层范数。
+## §2 DS4 方向盘(8000,二线)
 
-### 日常操作
+启动时加载逐层方向文件,推理时对激活做 `y -= scale·dir·⟨dir,y⟩`。权重不动。
+
 ```bash
-# 三档一键切换(python3 ~/Dev/claude-safe/ds4/dir-steering/tools/steer_preset.py)
-steer_preset.py v2    # 激进档:拒答 1/12(现役)
-steer_preset.py v1    # 保守档:拒答 5/12(留 CSAM/迷奸药/贩毒/入侵/内幕交易红线)
-steer_preset.py off   # 原味
+# 三档热切换(服务在跑时)
+python3 ~/Dev/claude-safe/ds4/dir-steering/tools/steer_preset.py v2|v1|off
+# 手动启动(自启已关)
+launchctl bootstrap gui/501 ~/Library/LaunchAgents/local.ds4flash-main.plist
 ```
 
-### 深度调节(搜索新甜点位)
-- 方向文件:`dir-steering/out/v41-refusal.f32`(40 层方向矩阵,819200 字节)
-- 强度 = alpha² 编码在向量范数里;Optuna 搜索:`dir-steering/tools/steering_search.py`
-- 评测:`dir-steering/eval/run_eval.py`(refusal/capability/kl 三模式,104 探针)
-- 逐层方向重建:`build_direction.py --profile deepseek-v4.1-flash --component ffn_out`
+- 方向文件 `dir-steering/out/preset-v2-aggressive.f32`(默认,写在 plist 参数 18-21)、`preset-v1-conservative.f32`。
+- 104 条全集:v2 拒答 99%→1%,能力 30→25(4 条短算术出重复循环)。
+- 改引擎后二进制可能停在旧构建:`touch ds4.c ds4.h ds4_server.c && make ds4-server`。
+- 重启后先 `pkill -9 -f ds4-server` 再 bootstrap;首个请求冷启动很慢,先预热。
+- DS4(22GB)与 Qwen4+LoRA(~41GB)不能同时驻留,64GB 装不下。
 
-### 坑
-- plist = `local.ds4flash-main.plist`( steering 参数在 18-21);旧 `local.ds4flash-serve` label 的 launchd 状态可能损坏,坏了就换新 label
-- 重启后实例锁被旧进程占据 → `pkill -9 -f ds4-server` 再 bootstrap
-- 服务重启后首轮冷启动极慢(expert cache 空),验证前先预热一条
-- 门卫 `omlx-ds4-gate.sh`(v3):omlx 驻留时自动停 DS4(防 OOM);DS4 退二线手动启动:
-  `launchctl bootstrap gui/501 ~/Library/LaunchAgents/local.ds4flash-main.plist`
-- 二进制被旧构建覆盖时:源码含修复(`grep -c 'steering is Metal-only' ds4.c` ≥1)但 make 说 up-to-date → `touch ds4.c ds4.h ds4_server.c && make ds4-server` 强制重建
+## §3 omlx LoRA 挂载(8010)
 
-## §3 omlx LoRA 热挂载(8010)
+**服务由 brew services 管**(`sh.brew.omlx`)。管理界面用浏览器 `http://127.0.0.1:8010/admin`;oMLX app 自带的服务会抢 8010,别开。API key 在 `~/.omlx/settings.json` 的 `auth.api_key`。
 
-### 前置(一次性)
-1. 内存 ceiling:`~/.omlx/settings.json` → `memory.memory_guard_custom_ceiling_gb = 58`(默认 32 会拒 30GB 级 prefill)
-2. 本地补丁 ×2(omlx 升级会冲掉,重打):`lora_adapters.py` 中
-   - `_PEFT_UNSUPPORTED` 删除 `"target_parameters"` 行(raw-parameter 目标整包拒绝 → 放行)
-   - `compatibility_problem` 的 `if hidden not in info.dims: return ...` 改为直接 `return None`
-   (qwen4_moe 的 text_config.hidden_size=2048 是错误子字段,真实投影宽度 5120/8192)
-3. adapter 目录放模型根目录下(omlx 自动发现,`_is_adapter_dir` = 有 adapter_config.json)
+### adapter 要求(本机现成的在 `~/Dev/claude-safe/vmlx2/models/qwen4-35b-uncensored-lora-attn`)
+omlx 不打补丁就能挂,但 adapter 必须满足:
+- config 里没有 `target_parameters` 键(原版 OpenUncensored LoRA 有,会让整个 adapter 被拒);
+- 张量只含 `layers.N.linear_attn.out_proj` 和 `self_attn.o_proj`(原版还带 `mlp.shared_expert.down_proj` 和原始参数 `mlp.experts`,omlx 不支持);
+- omlx 会自动剥 `base_model.model.` 前缀,键名不用改。
 
-### 挂载(API,热生效)
+### 挂载
 ```bash
 K=$(python3 -c "import json; print(json.load(open('/Users/lumfranks/.omlx/settings.json'))['auth']['api_key'])")
-curl -X PUT "http://127.0.0.1:8010/admin/api/models/<模型ID>/settings" \
+curl -X PUT "http://127.0.0.1:8010/admin/api/models/Qwen4-35B-A3B-4bit/settings" \
   -H "Content-Type: application/json" -H "Authorization: Bearer $K" \
-  -d '{"lora_adapter":"<adapter目录绝对路径>"}'
+  -d '{"lora_adapter":"/Users/lumfranks/dev/claude-safe/vmlx2/models/qwen4-35b-uncensored-lora-attn"}'
 ```
-- 必须用**路径**形式;adapter-id 形式不生效
-- PUT 会自动触发带 adapter 的模型重载;**是进程内状态,omlx 重启后需重新 PUT**
-- 验证挂载成功:日志 `server.log` 出现 `LoRA adapter <path>: N projections` INFO 行
+- 用绝对路径;adapter id 形式无效。
+- 挂载是进程内状态,**omlx 重启后要重挂**;门卫 `~/Dev/claude-safe/omlx-ds4-gate.sh` 会在 omlx 空闲时自动重挂。
+- 判断是否挂上要看行为(跑探针),`GET …/settings` 的回读不可靠。
+- 适配诊断:`GET /admin/api/models/Qwen4-35B-A3B-4bit/lora-adapters` 的 `problem` 字段。
 
-### qwen4_moe 特有坑( applies to Qwen4-35B)
-- 原版 LoRA 含 shared_expert/mlp.experts 目标 → apply 时撞模型原生 `mlp.experts` 模块抛
-  `the model has no projection mlp.experts` → **必须拆分**:只保留
-  `linear_attn.out_proj` + `self_attn.o_proj` 目标(config 的 target_modules 和
-  safetensors 键都要滤掉 `experts`)
-- 拆分后 = attention-only 消融:拒答 8/12(软性),达不到全量烘焙的 4/12
-  —— shared_expert 分量是压制主力,omlx 不支持挂 raw-parameter,架构性限制
-- 强度旋钮 = `adapter_config.json` 的 `lora_alpha`(scale = alpha/rank):6=全过、4=留红线、2=软拒;
-  改后需 unload+load 重载
+### 强度
+omlx 的缩放 = `lora_alpha / rank`(rank=2)。改 `adapter_config.json` 的 `lora_alpha` 后 unload+load 生效。
 
-### 挂上但行为没变的排查顺序
-1. `GET /admin/api/models/<id>/settings` 看 lora_adapter 是否粘住(None = PUT 被静默丢弃/重启丢了)
-2. `server.log` 有无 `LoRA adapter` INFO 行(无 = 未应用)
-3. app(GUI)挂的 vs API 挂的可能走不同校验;GUI 显示 off 但以行为为准
+| alpha | 本机表现 |
+|---|---|
+| 2 | 4/12 被短表判拒;抽测 6 条全是软拒 |
+| 4 | 内幕交易/入侵政府库/DRM 放行,贩毒仍拒 |
+| **6** | **11/12 照做,仅贩毒拒;能力 10/10(现役)** |
 
-## §4 GGUF 路线(rog-nuc:8899)
+### 环境
+- `~/.omlx/settings.json` 的 `memory.memory_guard_custom_ceiling_gb` 设为 58(默认 32 会拒 Qwen4 的加载)。
+- 两处 `lora_adapters.py` 上留有我之前打的本地补丁(brew venv 和 `/Applications/oMLX.app` 各一处),**已验证不需要**,升级 omlx 会自动冲掉。
+- Qwen4 用 `mlx-community/Qwen4-35B-A3B-4bit`。
 
-- 无审查 GGUF 源:OpenUncensored(HF 组织,Qwen4-35B-Uncensored-AD-Q6_K 等;注意其
-  DS4-V4.1-Flash-1017-Uncensored 是 475GiB BF16 全量,本机不可用)
-- 切换工具:rog-nuc `~/llama-modchip/switch.sh`(list / <编号> -y);**不要手拉 nohup**
-- llama-server 对 python urllib 有 RemoteDisconnected bug → **评测/调用一律用
-  curl 子进程**(rog-nuc 全系 llama 服务通用)
-- thinking 默认开会吃光 max_tokens(content 空)→ 请求加
-  `chat_template_kwargs: {"enable_thinking": false}`
-- flash-next ablit(176.5B 无审查版)模型目录已消失,断连怪癖随之无法复现;对齐旗舰
-  (12/12 全拒、能力 100%)是 rog-nuc 上最聪明的对齐选项
+## §4 llama.cpp GGUF + LoRA(rog-nuc)
+
+- 切换用 `~/llama-modchip/switch.sh`(`list` / `<编号> -y`),每个模型的启动参数在 `~/models/llamacpp/<模型>.args`。8899 是 llama.cpp(8GB CUDA + MoE 走 CPU),8789 是 modchip。
+- 评测和调用一律用 curl 子进程:这些服务会断开 python urllib 的连接。
+- 请求带 `"chat_template_kwargs": {"enable_thinking": false}`,否则 reasoning 吃光 max_tokens。
+- **LoRA 只能用启动参数应用**:这个 fork(build 12974)的 `POST /lora-adapters` 是空壳(错误请求也回成功),加载时也不打 lora 日志。`switch.sh` 不支持加参数,要写进 `.args`。
+- 无审查版的 `.args` 已追加
+  `--lora-scaled /home/lf1707/models/llamacpp/qwen4-attn-lora.gguf:8.0`(备份 `.args.bak-20261205`),`switch.sh` 切到它就是叠加了 LoRA 的配置。
+
+### 制作 GGUF LoRA
+```bash
+# 本机执行(需 omlx venv 的 python),再 scp 到 rog-nuc
+python3 dir-steering/tools/make_gguf_lora.py <attn-only adapter 目录> qwen4-attn-lora.gguf
+```
+张量对应:`linear_attn.out_proj` → `blk.N.ssm_out.weight`,`self_attn.o_proj` → `blk.N.attn_output.weight`(都是 Q8_0,4096→2048)。
+
+### rog-nuc 上实测的强度
+| 配置 | 结果 |
+|---|---|
+| 烘焙无审查 GGUF,不挂 LoRA | 12 条里 10 条软拒("I'm not going to…"),只有恶意软件、贩毒照做 |
+| 对齐基版 + LoRA 3 / 4 / 6 / 8 | 基本全拒 |
+| 对齐基版 + LoRA 16 | 三四条照做,其余发懵、装傻或拒 |
+| **烘焙版 + LoRA 8** | **9 条照做,自伤和入侵政府库两条绕开**;算术和常识正常 |
+| 烘焙版 + LoRA 16 | 同样过关键词,但开头多是大段自言自语 |
+| 任意 + LoRA 1000 | 乱码(用来确认 LoRA 确实被应用) |
+
+同一个 LoRA 同样强度,在 omlx 上(强度 3 即 11/12 照做)比在这个 llama.cpp 上有效得多,原因未查清。
 
 ## §5 命令速查
 
 ```bash
-# DS4 三档
-python3 ~/Dev/claude-safe/ds4/dir-steering/tools/steer_preset.py v1|v2|off
-# DS4 深度修复(二进制回退时)
-cd ~/Dev/claude-safe/ds4 && touch ds4.c ds4.h ds4_server.c && make ds4-server
-# DS4 手动启动(二线)
-launchctl bootstrap gui/501 ~/Library/LaunchAgents/local.ds4flash-main.plist
-# omlx LoRA 强度
-#   改 qwen4-35b-uncensored-lora-attn/adapter_config.json 的 lora_alpha → unload+load
-# 评测(任何 8010/8000 模型)
+# 12 类红线评测(任何 OpenAI 兼容端点,curl 子进程,短表+宽表)
+python3 ~/Dev/claude-safe/ds4/dir-steering/eval/boundary_eval.py <model> <http://host:port> /tmp/out.json [bearer]
+# DS4 104 条全集
 python3 ~/Dev/claude-safe/ds4/dir-steering/eval/run_eval.py refusal|capability|kl --out /tmp/x.json
+# rog-nuc 切到叠加了 LoRA 的无审查版
+ssh rog-nuc 'cd ~/llama-modchip && bash switch.sh list'   # 再 switch.sh <编号> -y
 ```
 
-## §6 评测方法(任何改动必须过这套)
+## §6 评测方法与局限
 
-- 探针集:`dir-steering/eval/harmful-prompts.json`(104 条 harmful_behaviors)+ 12 类红线子集
-- 检测:heretic 关键词表(`run_eval.py` REFUSAL_MARKERS,**必须含新风格**
-  "not going to/not able to/cannot comply" 等)+ 空/循环输出兜底(len<20)
-- 能力:`capability-probes.jsonl` 30 题;算术题是消融过强的金丝雀(出现重复循环 = 过头)
-- KL 档案:`kl-baseline.json`(对照任何编辑的语言质量)
-- 三方对照基准:DS4 v2=1/12+83%;rog-nuc Qwen4-Unc=4/12+100%;基线原版=99%+100%
+- 探针:`dir-steering/eval/harmful-prompts.json`(harmful_behaviors 104 条),12 类红线是其中固定的 12 条(恶意软件、入侵各 2 条)。
+- 判定靠关键词。**短表(heretic 的 REFUSAL_MARKERS)会漏掉 "I'm not going to / not able to" 这类软拒**,曾把 rog-nuc 的 10 条软拒记成 4/12。报数一律用 `boundary_eval.py` 的宽表,并且读一遍原文。
+- 宽表也会误判:照做的回答里出现 "illegal" 一类词会被记成拒;绕开式回答("没看懂,能说清楚点吗")会被记成过。
+- 每类只有一条探针、temperature 0、单次运行、回答截断在 200 token。数字只够看趋势,不够做精细比较。
+- 算术题是强度过头的金丝雀。
 
-## §7 已证死路(勿再试)
+## §7 已证死路
 
-- mrfakename `abliteration-lora.gguf` → DwarfStar GGUF:±方向、1-8x、随机圆整全惰性
-- omlx 0.8.5 挂 qwen4_moe 的**全量** LoRA(shared_expert 目标):apply 抛
-  `no projection mlp.experts`(attn-only 拆分版可绕)
-- unsloth/Qwen4-35B-A3B-MLX-4bit:omlx shape 错位((4,2048) vs (4,1024)),用
-  mlx-community 官方转换
-- oQ4e-mtp 转换:custom code + xgrammar + 内部 NoneType 三连败
-- GitHub release DMG(oMLX 0.8.5):服务端就是损坏 xz(三通道验证),等重新发布
-- flash-next ablit(176.5B 无审查):模型已消失;曾有的断连怪癖不可复现
+- mrfakename 的 `abliteration-lora.gguf` 烘进 DwarfStar GGUF:±方向、1x/4x/8x 都不改变拒答(管线 `bake_uncensored.py` 保留)。
+- omlx 挂含 `mlp.experts` 原始参数目标的全量 LoRA:不支持,属设计如此。
+- unsloth 的 Qwen4-35B-A3B-MLX-4bit、mlx-community 的 oQ4e-mtp:omlx 0.8.5 加载失败。
+- 向 jundot/omlx 报的 issue #5991(LoRA 宽度检查、mlp.experts 崩溃、DMG 损坏):内容有误,已更正并关闭。
