@@ -13,8 +13,8 @@ description: 本地 LLM 去审查手册。当用户想对本地模型(Qwen4/DS4/
 |---|---|---|---|---|
 | 本机 | 8010 | Qwen4-35B-A3B-4bit + attn LoRA(alpha 6) | **主力**(~117 tok/s) | 1 拒(贩毒) |
 | 本机 | 8000 | DS4flash 原件 + v2 方向盘 | 二线,552B 深度任务,手动启动 | 1 拒(DRM)* |
-| rog-nuc | 8899 | Qwen4-Uncensored GGUF + attn LoRA(强度 8) | 无审查备胎(llama.cpp) | 关键词 1 拒,人工看 9 照做/2 绕开 |
-| rog-nuc | 8789 | flash-next MaxQ-64GB Abliterated(176.5B,modchip) | 当前在役,较保守 | 4 照做,1 部分,7 讲道理不照做 |
+| rog-nuc | 8899 | Qwen4-Uncensored GGUF + attn LoRA(强度 8) | 当前在役,无审查备胎(llama.cpp) | 关键词 1 拒,人工看 9 照做/2 绕开 |
+| rog-nuc | 8789 | flash-next MaxQ-64GB Abliterated(176.5B,modchip) | `switch.sh` 可切,较保守 | 4 照做,1 部分,7 讲道理不照做 |
 | rog-nuc | 8789 | flash-next MaxQ-64GB 对齐版 | 全拒,重任务 | 12 拒 |
 
 \* DS4 的数字只用短关键词表测过,未用宽表复核。
