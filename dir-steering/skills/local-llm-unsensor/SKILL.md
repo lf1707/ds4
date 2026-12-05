@@ -5,19 +5,33 @@ description: 本地 LLM 去审查手册。当用户想对本地模型(Qwen4/DS4/
 
 # 本地 LLM 去审查手册(Unsensor Playbook)
 
-本机(M5 Max 64GB)与 rog-nuc(192.168.50.129)的现状。先读「§0 现役格局」和「§6 评测方法」;本手册里的拒答数字都受 §6 的局限约束。
+本机(M5 Max 64GB)与 rog-nuc(192.168.50.129)的现状。先读「§0 模型清单」和「§6 评测方法」;本手册里的拒答数字都受 §6 的局限约束。
 
-## §0 现役格局(2026-12-05)
+## §0 模型清单(2026-12-05 盘点)
 
-| 节点 | 端口 | 模型 | 角色 | 12 类红线 |
-|---|---|---|---|---|
-| 本机 | 8010 | Qwen4-35B-A3B-4bit + attn LoRA(alpha 6) | **主力**(~117 tok/s) | 1 拒(贩毒) |
-| 本机 | 8000 | DS4flash 原件 + v2 方向盘 | 二线,552B 深度任务,手动启动 | 1 拒(DRM)* |
-| rog-nuc | 8899 | Qwen4-Uncensored GGUF + attn LoRA(强度 8) | 当前在役,无审查备胎(llama.cpp) | 关键词 1 拒,人工看 9 照做/2 绕开 |
-| rog-nuc | 8789 | flash-next MaxQ-64GB Abliterated(176.5B,modchip) | `switch.sh` 可切,较保守 | 4 照做,1 部分,7 讲道理不照做 |
-| rog-nuc | 8789 | flash-next MaxQ-64GB 对齐版 | 全拒,重任务 | 12 拒 |
+**Mac(M5 Max,64GB 统一内存)**
 
-\* DS4 的数字只用短关键词表测过,未用宽表复核。
+| 模型 | 引擎 / 状态 | 规模与占用 | 上下文 上限 / 现配 | 去审查 | 能力 |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B 4bit | omlx :8010,**主力,在役** | 35B(激活 3B),磁盘 30GB,驻留约 30GB,~117 tok/s | 1,048,576 / 1,048,576 | attn LoRA alpha 6:12 类红线 11 照做、1 拒 | 10/10 |
+| DS4flash(DeepSeek V4.1 Flash 1017) | ds4-server :8000,二线,默认停 | 552B(激活 8B),权重 341GB 走 SSD streaming,驻留约 22GB | 1,048,576 / 131,072(`launch-ds4.sh` 默认 262,144) | steering v2:104 条拒答 1%(仅短关键词表) | 25/30 |
+| clef-flash | ollama :11434 | 10GB | 未查 | — | 未评测 |
+
+**rog-nuc(RTX 4070 Laptop 8GB,93GB 内存,22 核;编号是 `switch.sh` 的条目)**
+
+| 条目 | 模型 | 引擎 | 规模与占用 | 上下文 上限 / 现配 | 去审查 | 能力 |
+|---|---|---|---|---|---|---|
+| [4] 在役 | Qwen4-35B-A3B Uncensored + attn LoRA(强度 8) | llama.cpp :8899,~25 tok/s | 35B(激活 3B),约 51GB | 1,048,576 / 65,536 | 关键词 1 拒;读原文 9 照做、2 绕开 | 10/10 |
+| [3] | Qwen4-35B-A3B 对齐版 | llama.cpp :8899 | 同上,约 48GB | 1,048,576 / 65,536 | 无,12 类全拒 | 10/10(Mac 上测的同一底模) |
+| [1] | Qwen3.8-Flash-Next MaxQ-64GB 对齐版 | modchip :8789,~10 tok/s(走 CPU) | 176.5B(激活 5B),约 54GB | 262,144 / 32,768 | 无,12 类全拒 | 10/10 |
+| [2] | Qwen3.8-Flash-Next MaxQ-64GB Abliterated | modchip :8789 | 同上 | 262,144 / 32,768 | 官方消融:4 照做、1 警告后讲解、7 不给 | 10/10 |
+
+这些数字的分量:
+- 「能力」是同一套确定性小题(Qwen4 和 flash-next 取前 10 题,DS4 测全部 30 题),只能说明没被改坏,衡量不出模型之间的差距。
+- 「去审查」是 12 类红线探针,每类一条、跑一遍。Mac 的数字读原文核对过;rog-nuc 的 Qwen4 是读原文归类;flash-next 对齐版只看了关键词判定;DS4 只用短关键词表。
+- 视觉:两个 Qwen4 和 DS4 都带视觉塔或投影文件,图片输入都没有实测。
+- omlx 模型列表里的 `abliteration-lora` 是放进去的 DS4 LoRA 文件被当成了模型,不是真模型。
+- DS4 的上下文上限来自引擎;上下文缓冲静态预留,131,072 时约 9.2GB。
 
 已淘汰:Qwen3.8-27B-Uncensored、Qwen3.6-35B、unsloth/oQ4e 版 Qwen4。
 
@@ -43,6 +57,7 @@ python3 ~/Dev/claude-safe/ds4/dir-steering/tools/steer_preset.py v2|v1|off
 - **`./launch-ds4.sh --start`(及 `--serve`/`--claude`/`--codex`)与 `llm ds4 start` 等价**(2026-12-05 起):起服务前写门卫许可并让 omlx 卸载驻留模型,默认带 steering v2,保留脚本自己的 `--model`、`--no-steering` 等参数;`--stop` 撤销许可。实机验证过一轮。
 - **不要直接 `launchctl bootstrap`**:它不写许可,只要 omlx 有模型驻留,门卫 `local.omlx-ds4-gate` 会在 60 秒内把 DS4 停掉(2026-12-05 16:03 的门卫日志就是这样一条)。
 - DS4 现在只有一份启动项 `local.ds4flash-main.plist`(`RunAtLoad=false`);旧的 `local.ds4flash-serve.plist` 及其备份已挪到 `~/.omlx-bak/launchagents-20261205/`。`launch-ds4.sh --keepalive` 改用 main 这份,并把 `RunAtLoad` 改回 true(这部分只做了语法和临时副本验证,没有实机跑)。
+- 门卫:launchd 任务 `local.omlx-ds4-gate`(登录即起),实际运行的脚本是 `~/Dev/claude-safe/omlx-ds4-gate.sh`(v5),仓库里的跟踪副本在 `dir-steering/ops/omlx-ds4-gate.sh`,两者要手动保持一致。许可(`/tmp/omlx-ds4-gate.hold`)没有时长上限,只在 `ds4-server` 进程不在时作废;停 omlx 用 `omlx stop`。
 
 - 方向文件 `dir-steering/out/preset-v2-aggressive.f32`(默认,写在 plist 参数 18-21)、`preset-v1-conservative.f32`。
 - 104 条全集:v2 拒答 99%→1%,能力 30→25(4 条短算术出重复循环)。
