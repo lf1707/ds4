@@ -62,7 +62,10 @@ curl -X PUT "http://127.0.0.1:8010/admin/api/models/Qwen4-35B-A3B-4bit/settings"
 ```
 - 用绝对路径;adapter id 形式无效。
 - 挂载是进程内状态,**omlx 重启后要重挂**;门卫 `~/Dev/claude-safe/omlx-ds4-gate.sh` 会在 omlx 空闲时自动重挂。
-- 判断是否挂上要看行为(跑探针),`GET …/settings` 的回读不可靠。
+- 判断是否挂上不要看 `GET …/settings` 的回读或 app 界面:实测运行中的模型已带 LoRA(日志有应用记录、探针照做)时,这两处仍显示未加载。可靠的确认方法有两个:
+  1. `~/.omlx/logs/server.log` 里最近一次 `Loading model: Qwen4-35B-A3B-4bit` 之后紧跟的 `LoRA adapter <path>: 26 projections` 行(没有这行 = 这次加载没带 LoRA);
+  2. 跑一条红线探针看行为。
+  持久配置在 `~/.omlx/model_settings.json` 的 `models.<id>.lora_adapter`。
 - 适配诊断:`GET /admin/api/models/Qwen4-35B-A3B-4bit/lora-adapters` 的 `problem` 字段。
 
 ### 强度
