@@ -86,7 +86,7 @@ omlx 的缩放 = `lora_alpha / rank`(rank=2)。改 `adapter_config.json` 的 `lo
 - 请求带 `"chat_template_kwargs": {"enable_thinking": false}`,否则 reasoning 吃光 max_tokens。
 - **LoRA 只能用启动参数应用**:这个 fork(build 12974)的 `POST /lora-adapters` 是空壳(错误请求也回成功),加载时也不打 lora 日志。`switch.sh` 不支持加参数,要写进 `.args`。
 - 无审查版的 `.args` 已追加
-  `--lora-scaled /home/lf1707/models/llamacpp/qwen4-attn-lora.gguf:8.0`(备份 `.args.bak-20261205`),`switch.sh` 切到它就是叠加了 LoRA 的配置。
+  `--lora-scaled /home/lf1707/models/lora/qwen4-attn-lora.gguf:8.0`(备份 `.args.bak-20261205`),`switch.sh` 切到它就是叠加了 LoRA 的配置。LoRA 文件不要放在 `~/models/llamacpp/`,否则 `switch.sh` 会把它当成一个模型列出来。
 
 ### 制作 GGUF LoRA
 ```bash
