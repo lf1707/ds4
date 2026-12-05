@@ -32,11 +32,15 @@ description: 本地 LLM 去审查手册。当用户想对本地模型(Qwen4/DS4/
 启动时加载逐层方向文件,推理时对激活做 `y -= scale·dir·⟨dir,y⟩`。权重不动。
 
 ```bash
-# 三档热切换(服务在跑时)
+# 启动/停止(唯一正确的方式):先让 omlx 卸载驻留模型、写门卫许可,再带 steering v2 起 DS4
+llm ds4 start          # 等价 llm start ds4
+llm ds4 stop           # 停 DS4;门卫约 1-3 分钟内重新加载 Qwen4+LoRA
+llm ds4 status
+# 三档热切换(DS4 在跑时)
 python3 ~/Dev/claude-safe/ds4/dir-steering/tools/steer_preset.py v2|v1|off
-# 手动启动(自启已关)
-launchctl bootstrap gui/501 ~/Library/LaunchAgents/local.ds4flash-main.plist
 ```
+
+- **不要用 `./launch-ds4.sh --start`(或 `--claude`/`--codex`)或直接 `launchctl bootstrap` 起 DS4**:它们不卸载 omlx、不写许可,`launch-ds4.sh` 起的还不带 steering;只要 omlx 有模型驻留,门卫 `local.omlx-ds4-gate` 会在 60 秒内把 DS4 停掉(2026-12-05 16:03 的门卫日志就是这样一条)。
 
 - 方向文件 `dir-steering/out/preset-v2-aggressive.f32`(默认,写在 plist 参数 18-21)、`preset-v1-conservative.f32`。
 - 104 条全集:v2 拒答 99%→1%,能力 30→25(4 条短算术出重复循环)。
